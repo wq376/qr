@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>爆速QRリーダー</title>
+    <!-- 定番の軽量QR読み取りライブラリ jsQR を読み込み -->
+    <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #000;
+            color: white;
+            font-family: sans-serif;
+            overflow: hidden; /* スクロール禁止 */
+        }
+
+        /* 全画面ビデオ表示 */
+        #video-container {
+            position: relative;
+            width: 100vw;
+            height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+        }
+
+        video {
+            width: 100%;
+            height: 100%;
+            object-fit: cover; /* 画面いっぱいに広げる */
+        }
+
+        /* 読み取りガイド枠（ここにかざしてね、という枠） */
+        #scan-region {
+            position: absolute;
+            width: 250px;
+            height: 250px;
+            border: 4px solid rgba(255, 255, 255, 0.6);
+            border-radius: 20px;
+            box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.5); /* 枠外を暗くする */
+            z-index: 10;
+            transition: border-color 0.1s;
+        }
+
+        /* 読み取り成功時の枠の色 */
+        .scanned {
+            border-color: #00ff00 !important;
+            background-color: rgba(0, 255, 0, 0.1);
+        }
+
+        /* 結果表示エリア */
+        #result-overlay {
+            position: absolute;
+            bottom: 50px;
+            left: 0;
+            right: 0;
+            text-align: center;
+            z-index: 20;
+            pointer-events: none;
+        }
+        
+        #result-text {
+            background: rgba(255, 255, 255, 0.9);
+            color: black;
+            padding: 10px 20px;
+            border-radius: 30px;
+            display: inline-block;
+            font-weight: bold;
+            font-size: 18px;
+            min-height: 24px;
+        }
+
+        /* スタートボタン（iOSはユーザー操作がないとカメラ/音が許可されないため） */
+        #start-btn {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            padding: 20px 40px;
+            font-size: 20px;
+            background: #007aff;
+            color: white;
+            border: none;
+            border-radius: 10px;
+            z-index: 100;
+            cursor: pointer;
+        }
+    </style>
+</head>
+<body>
+
+    <button id="start-btn">カメラを起動する</button>
+
+    <div id="video-container">
+        <!-- iOSでインライン再生するために playsinline が必須 -->
+        <video id="video" playsinline></video>
+        <div id="scan-region"></div>
+        <div id="result-overlay">
+            <div id="result-text">QRコードをかざしてください</div>
+        </div>
+    </div>
+
+    <!-- 解析用の隠しキャンバス -->
+    <canvas id="canvas" hidden></canvas>
+
+    <script>
+        const video = document.getElementById("video");
+        const canvas = document.getElementById("canvas");
+        const ctx = canvas.getContext("2d");
+        const resultText = document.getElementById("result-text");
+        const scanRegion = document.getElementById("scan-region");
+        const startBtn = document.getElementById("start-btn");
+
+        // ビープ音の準備（Web Audio API）
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        
+        function beep() {
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            const oscillator = audioCtx.createOscillator();
+            const gainNode = audioCtx.createGain();
+            oscillator.type = 'square';
+            oscillator.frequency.setValueAtTime(880, audioCtx.currentTime); // ピッ！という高い音
+            oscillator.connect(gainNode);
+            gainNode.connect(audioCtx.destination);
+            oscillator.start();
+            setTimeout(() => oscillator.stop(), 100); // 0.1秒だけ鳴らす
+        }
+
+        // カメラ起動処理
+        startBtn.addEventListener('click', async () => {
+            startBtn.style.display = 'none';
+            try {
+                // 背面カメラを高画質で取得
+                const stream = await navigator.mediaDevices.getUserMedia({ 
+                    video: { 
+                        facingMode: "environment",
+                        width: { ideal: 1280 },
+                        height: { ideal: 720 } 
+                    } 
+                });
+                video.srcObject = stream;
+                video.play();
+                requestAnimationFrame(tick);
+            } catch (err) {
+                alert("カメラの起動に失敗しました。HTTPS環境か確認してください。\n" + err);
+                startBtn.style.display = 'block';
+            }
+        });
+
+        // 連続スキャン処理
+        function tick() {
+            if (video.readyState === video.HAVE_ENOUGH_DATA) {
+                // キャンバスのサイズをビデオに合わせる
+                canvas.height = video.videoHeight;
+                canvas.width = video.videoWidth;
+                
+                // ビデオ映像をキャンバスに描画
+                ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+                
+                // キャンバスから画像データを取得して解析
+                // パフォーマンス向上のため、本来は「枠内」だけ切り抜いて渡すとさらに速くなりますが
+                // jsQRは十分に速いので今回は全体を渡しています。
+                const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                
+                // jsQRで解析実行
+                const code = jsQR(imageData.data, imageData.width, imageData.height, {
+                    inversionAttempts: "dontInvert",
+                });
+
+                if (code) {
+                    // QRコードが見つかった時
+                    
+                    // 枠を緑にする
+                    scanRegion.classList.add("scanned");
+                    
+                    // 結果を表示
+                    resultText.innerText = "読取完了: " + code.data;
+                    
+                    // 音を鳴らす（連打防止のため少し間隔をあける制御を入れても良い）
+                    // ここではシンプルに毎回鳴らしています
+                    // beep(); 
+                    
+                    // ★重要：一度読み取ったら少し待つなどの処理がないと、
+                    // 1秒間に何十回も「ピッ！」となってしまうため、
+                    // 実用時はここでフラグ管理をして連続読み取りを防ぎます。
+                     if (!window.isScanned) {
+                        beep();
+                        window.isScanned = true;
+                        setTimeout(() => { 
+                            window.isScanned = false; 
+                            scanRegion.classList.remove("scanned");
+                        }, 500); // 0.5秒後に復帰
+                     }
+
+                } else {
+                    // 見つからない時
+                    // scanRegion.classList.remove("scanned"); 
+                    // ※上記のsetTimeout処理とかぶるためコメントアウト
+                }
+            }
+            // ループ継続
+            requestAnimationFrame(tick);
+        }
+    </script>
+</body>
+</html>
